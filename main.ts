@@ -1,6 +1,28 @@
 // Nonogram solver — make.fun entry program (free bounty, no entry fee).
-// Node 22, built-in modules only, no network, no clock reading for the
-// solution itself (only a wall-clock budget so the whole run stays in time).
+// Node 22, built-in modules only, no network.
+//
+// FIXED version (2026-12-04): the submitted version timed out on the
+// site grader because it budgeted the 60 s wall by the clock
+// (Date.now) and deliberately spent the whole budget, so the run
+// finished at ~60 s locally and past the wall on the grader's
+// 1-CPU container — a timeout earns nothing on any column. It also
+// cut searches off by the clock, so two executions could answer
+// differently (the rules require byte-identical outputs and forbid
+// reading the wall clock as a source of variation).
+//
+// This version budgets by WORK, never by the clock: a global counter
+// counts the primitive operations (line solves and placement counts)
+// and every stage stops when its work allowance is spent. The output
+// is therefore a deterministic function of the input, and the total
+// work is capped so the run finishes well inside 60 s on one CPU.
+//
+// It also adds full probing at the root: trying every unknown cell
+// both ways with propagation. That cracks the 44x43 puzzle the old
+// version never solved (probing forces ~250 cells and leaves ~26
+// unknowns), while the 60-70 puzzles stay out of reach for any
+// systematic search in this budget (their lines carry hundreds of
+// thousands of placements and single-cell probing forces ~0 cells),
+// so probing there aborts after one unproductive round.
 //
 // Input format (per puzzle, as given in the task):
 //   /input/<id>/puzzle.txt
@@ -10,30 +32,6 @@
 // Output:
 //   /output/<id>/solution.txt
 //     one line per row, exactly <width> chars, '#' = filled, '.' = empty.
-//
-// Whole run budget: 60 seconds wall clock for all puzzles in /input.
-// Two passes: a quick pass (max 2 s per puzzle) solves the easy ones,
-// then all remaining time is shared among the puzzles still unsolved,
-// so one hard puzzle gets a big slice instead of ~6 s while the easy
-// ones leave most of the budget unused. If a puzzle is not solved in
-// its slice, we still write a best-effort grid so the output format
-// is always valid.
-//
-// Solver: exact DP line solver + constraint propagation + probing +
-// depth-first search that branches on the whole line with the fewest
-// placements. The official puzzles are planted grids drawn cell by
-// cell at density ~0.5, so a 60-70 line carries ~15-20 blocks and
-// line solving alone leaves ~90% of the cells unknown: single-cell
-// branching barely constrains anything, while fixing one whole line
-// (a few dozen placements) prunes hard. The earlier version branched
-// on single cells and did ~40 search nodes in 28 s on a 44x43 puzzle
-// (its Set-based DP and full-seed trial propagations cost ~700 ms a
-// node); this version's typed-array DP and line branching are what
-// make the large puzzles solvable at all.
-//
-// All scratch buffers are module-level and reused: every call chain
-// here is sequential (no re-entrant line solving), so one set of
-// buffers is enough and the hot loop allocates almost nothing.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -41,6 +39,12 @@ import { join } from "node:path";
 type Clues = number[][];
 
 const UNKNOWN = -1;
+
+// Deterministic work counter. Every primitive operation (one exact
+// line solve, one placement count) adds 1. All budgets are counts
+// of these, never wall-clock milliseconds, so the program's output
+// depends only on its input.
+let WORK = 0;
 
 function parsePuzzle(text: string): { width: number; height: number; rows: Clues; cols: Clues } {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0);
@@ -119,6 +123,7 @@ let SL_fillMark = new Int32Array(0);
 let SL_canEmpty = new Uint8Array(0);
 
 function solveLine(line: Int8Array, clue: number[], out: Int8Array): boolean {
+  WORK++;
   const L = line.length;
   const k = clue.length;
   const W1 = L + 1;
@@ -226,6 +231,7 @@ let CP_emptyBefore = new Int32Array(0);
 let CP_filledBefore = new Int32Array(0);
 
 function countPlacements(line: Int8Array, clue: number[], cap: number): number {
+  WORK++;
   const L = line.length;
   const k = clue.length;
   const W1 = L + 1;
@@ -286,6 +292,17 @@ function lineMatches(line: Int8Array, clue: number[]): boolean {
     bi++;
   }
   return bi === clue.length;
+}
+
+function isSolved(grid: Int8Array): boolean {
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) return false;
+  return true;
+}
+
+function countUnknown(grid: Int8Array): number {
+  let n = 0;
+  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) n++;
+  return n;
 }
 
 // ---- Propagation: dirty-flag line solving to a fixpoint ----
@@ -365,17 +382,6 @@ function propagate(grid: Int8Array, width: number, height: number, rows: Clues, 
   return true;
 }
 
-function isSolved(grid: Int8Array): boolean {
-  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) return false;
-  return true;
-}
-
-function countUnknown(grid: Int8Array): number {
-  let n = 0;
-  for (let i = 0; i < grid.length; i++) if (grid[i] === UNKNOWN) n++;
-  return n;
-}
-
 // ---- Line placement enumeration ----
 // Enumerates the placements of one line consistent with its known
 // cells, as full line assignments (1 = filled, 0 = empty), stopping
@@ -383,6 +389,7 @@ function countUnknown(grid: Int8Array): number {
 // A placement is a choice of start for every block; a known-filled
 // cell must be covered by some block, which is checked at the leaf.
 function enumPlacements(line: Int8Array, clue: number[], cap: number): Int8Array[] | null {
+  WORK++;
   const L = line.length;
   const k = clue.length;
   const out: Int8Array[] = [];
@@ -435,9 +442,12 @@ function readLine(grid: Int8Array, width: number, height: number, isRow: boolean
 // The line (row or column) with the fewest placements consistent
 // with the known cells, counting up to cap + 1. Lines with no
 // unknown cells are skipped (exactly one placement, nothing to do).
-function bestLine(grid: Int8Array, width: number, height: number, rows: Clues, cols: Clues, cap: number): { isRow: boolean; idx: number; count: number } | null {
+// Stops early when the work allowance is spent, returning the best
+// line found so far (or null when none was scanned yet).
+function bestLine(grid: Int8Array, width: number, height: number, rows: Clues, cols: Clues, cap: number, workLimit: number): { isRow: boolean; idx: number; count: number } | null {
   let best: { isRow: boolean; idx: number; count: number } | null = null;
   for (let r = 0; r < height; r++) {
+    if (WORK >= workLimit) return best;
     let unk = 0;
     for (let c = 0; c < width; c++) if (grid[r * width + c] === UNKNOWN) unk++;
     if (unk === 0) continue;
@@ -447,6 +457,7 @@ function bestLine(grid: Int8Array, width: number, height: number, rows: Clues, c
     if (best === null || n < best.count) best = { isRow: true, idx: r, count: n };
   }
   for (let c = 0; c < width; c++) {
+    if (WORK >= workLimit) return best;
     let unk = 0;
     for (let r = 0; r < height; r++) if (grid[r * width + c] === UNKNOWN) unk++;
     if (unk === 0) continue;
@@ -458,12 +469,57 @@ function bestLine(grid: Int8Array, width: number, height: number, rows: Clues, c
   return best;
 }
 
-// ---- Limited probing ----
+// ---- Full probing at the root ----
+// Tries every unknown cell both ways with propagation; when one
+// value contradicts, the other is forced. Runs in rounds until no
+// cell is forced or the work allowance is spent. Returns false only
+// when a cell contradicts both ways (no solution under the current
+// partial grid — cannot happen at the root, since the generator
+// plants a solution).
+//
+// Probing is the step that cracks the mid-size puzzles: on the
+// 44x43 practice puzzle it forces ~250 cells over a few rounds and
+// leaves ~26 unknowns. On the 60-70 puzzles it forces almost
+// nothing, so the first round's yield decides: when a round forces
+// fewer than 0.5% of the unknowns (and fewer than 4 cells), probing
+// is unproductive and stops at once instead of burning the budget.
+function fullProbe(grid: Int8Array, width: number, height: number, rows: Clues, cols: Clues, workLimit: number): boolean {
+  for (let round = 0; round < 40; round++) {
+    if (WORK >= workLimit) return true;
+    const unknownBefore = countUnknown(grid);
+    if (unknownBefore === 0) return true;
+    let forcedThisRound = 0;
+    for (let cell = 0; cell < grid.length; cell++) {
+      if (WORK >= workLimit) return true;
+      if (grid[cell] !== UNKNOWN) continue;
+      const r = Math.floor(cell / width);
+      const c = cell % width;
+      let bad1 = false;
+      let bad0 = false;
+      for (const val of [1, 0]) {
+        const trial = Int8Array.from(grid);
+        trial[cell] = val;
+        if (!propagate(trial, width, height, rows, cols, { rows: [r], cols: [c] })) {
+          if (val === 1) bad1 = true; else bad0 = true;
+        }
+      }
+      if (bad1 && bad0) return false;
+      if (bad1) { grid[cell] = 0; forcedThisRound++; propagate(grid, width, height, rows, cols, { rows: [r], cols: [c] }); }
+      else if (bad0) { grid[cell] = 1; forcedThisRound++; propagate(grid, width, height, rows, cols, { rows: [r], cols: [c] }); }
+    }
+    if (forcedThisRound === 0) return true;
+    if (forcedThisRound < Math.max(4, Math.floor(unknownBefore * 0.005))) return true;
+    if (isSolved(grid)) return true;
+  }
+  return true;
+}
+
+// ---- Limited probing (inside the search) ----
 // Tries the most constrained unknown cells both ways with
 // propagation only; if one value contradicts, the other is forced.
 // Kept small (few candidates, few rounds): it is a per-node cost,
 // and the line branching below does the heavy lifting.
-function probe(grid: Int8Array, width: number, height: number, rows: Clues, cols: Clues, deadline: number, strong = false): boolean {
+function probe(grid: Int8Array, width: number, height: number, rows: Clues, cols: Clues, workLimit: number, strong = false): boolean {
   // Strong probing (many candidates, many rounds) is what cracks the
   // puzzles line branching wanders on; it is too costly to run at
   // every node of the line-branching pass, so that pass uses the
@@ -471,7 +527,7 @@ function probe(grid: Int8Array, width: number, height: number, rows: Clues, cols
   const maxRounds = strong ? 30 : 6;
   const maxCands = strong ? 16 : 6;
   for (let round = 0; round < maxRounds; round++) {
-    if (Date.now() > deadline) return true;
+    if (WORK >= workLimit) return true;
     const rowUnk = new Int16Array(height);
     const colUnk = new Int16Array(width);
     const cands: number[] = [];
@@ -483,7 +539,7 @@ function probe(grid: Int8Array, width: number, height: number, rows: Clues, cols
     let forced: number | null = null;
     let forcedCell = -1;
     for (const cell of cands.slice(0, maxCands)) {
-      if (Date.now() > deadline) return true;
+      if (WORK >= workLimit) return true;
       let bad1 = false;
       let bad0 = false;
       for (const val of [1, 0]) {
@@ -508,14 +564,14 @@ function probe(grid: Int8Array, width: number, height: number, rows: Clues, cols
 // many placements): trial-propagate the most constrained candidate
 // cells both ways and branch on the one that constrains the most.
 interface BranchChoice {
-  timedOut: boolean;
+  outOfWork: boolean;
   cell: number;
   order: number[];
   forcedCell?: number;
   forcedVal?: number;
 }
 
-function chooseBranchCell(grid: Int8Array, width: number, height: number, rows: Clues, cols: Clues, deadline: number): BranchChoice | null {
+function chooseBranchCell(grid: Int8Array, width: number, height: number, rows: Clues, cols: Clues, workLimit: number): BranchChoice | null {
   const rowUnk = new Int16Array(height);
   const colUnk = new Int16Array(width);
   let unknown = 0;
@@ -532,7 +588,7 @@ function chooseBranchCell(grid: Int8Array, width: number, height: number, rows: 
   let bestMin = -1;
   let bestOrder: number[] = [1, 0];
   for (const cell of cands.slice(0, 8)) {
-    if (Date.now() > deadline) return { timedOut: true, cell: -1, order: [1, 0] };
+    if (WORK >= workLimit) return { outOfWork: true, cell: -1, order: [1, 0] };
     const forcedByVal: (number | null)[] = [null, null];
     for (const val of [1, 0]) {
       const trial = Int8Array.from(grid);
@@ -540,8 +596,8 @@ function chooseBranchCell(grid: Int8Array, width: number, height: number, rows: 
       if (propagate(trial, width, height, rows, cols, { rows: [Math.floor(cell / width)], cols: [cell % width] })) forcedByVal[val] = unknown - countUnknown(trial);
     }
     if (forcedByVal[1] === null && forcedByVal[0] === null) return null;
-    if (forcedByVal[1] === null) return { timedOut: false, cell: -1, order: [1, 0], forcedCell: cell, forcedVal: 0 };
-    if (forcedByVal[0] === null) return { timedOut: false, cell: -1, order: [1, 0], forcedCell: cell, forcedVal: 1 };
+    if (forcedByVal[1] === null) return { outOfWork: false, cell: -1, order: [1, 0], forcedCell: cell, forcedVal: 0 };
+    if (forcedByVal[0] === null) return { outOfWork: false, cell: -1, order: [1, 0], forcedCell: cell, forcedVal: 1 };
     const minF = Math.min(forcedByVal[1]!, forcedByVal[0]!);
     if (minF > bestMin) {
       bestMin = minF;
@@ -550,10 +606,10 @@ function chooseBranchCell(grid: Int8Array, width: number, height: number, rows: 
     }
   }
   if (bestCell < 0) return null;
-  return { timedOut: false, cell: bestCell, order: bestOrder };
+  return { outOfWork: false, cell: bestCell, order: bestOrder };
 }
 
-interface SearchState { nodes: number; deadline: number; allowLineBranch: boolean }
+interface SearchState { nodes: number; workLimit: number; allowLineBranch: boolean }
 
 // Branch on a whole line when its surviving placements are few:
 // fixing a line at once prunes far harder than fixing one cell.
@@ -561,13 +617,21 @@ const LINE_BRANCH_MAX = 64;
 const COUNT_CAP = 512;
 
 function search(grid: Int8Array, width: number, height: number, rows: Clues, cols: Clues, st: SearchState, seed?: { rows?: number[]; cols?: number[] }): Int8Array | null {
-  if (Date.now() > st.deadline) return null;
+  if (WORK >= st.workLimit) return null;
   if (!propagate(grid, width, height, rows, cols, seed)) return null;
   if (isSolved(grid)) return grid;
   st.nodes++;
+  WORK++;
   // The most constrained line decides the next step.
-  const best = bestLine(grid, width, height, rows, cols, COUNT_CAP);
-  if (best === null) return grid; // no unknowns left (paranoia; isSolved above)
+  const best = bestLine(grid, width, height, rows, cols, COUNT_CAP, st.workLimit);
+  if (best === null) {
+    // bestLine returns null both when no line has unknowns (the grid
+    // really is solved) and when the work allowance ran out before it
+    // scanned a line with unknowns. Only the first case is a
+    // solution: returning the grid in the second case would hand back
+    // a half-filled grid as if it were solved.
+    return isSolved(grid) ? grid : null;
+  }
   if (best.count === 0) return null;
   if (best.count === 1) {
     // A line with a unique placement is forced, not a branch: apply
@@ -594,7 +658,7 @@ function search(grid: Int8Array, width: number, height: number, rows: Clues, col
     if (placements.length === 0) return null;
     const len = best.isRow ? width : height;
     for (const p of placements) {
-      if (Date.now() > st.deadline) return null;
+      if (WORK >= st.workLimit) return null;
       const trial = Int8Array.from(grid);
       for (let i = 0; i < len; i++) {
         trial[best.isRow ? best.idx * width + i : i * width + best.idx] = p[i];
@@ -604,17 +668,17 @@ function search(grid: Int8Array, width: number, height: number, rows: Clues, col
       const branchSeed = best.isRow ? { rows: [best.idx], cols: allCols } : { rows: allRows, cols: [best.idx] };
       const res = search(trial, width, height, rows, cols, st, branchSeed);
       if (res) return res;
-      if (Date.now() > st.deadline) return null;
+      if (WORK >= st.workLimit) return null;
     }
     return null;
   }
   // Every line still has many placements: probe a little, then fall
   // back to branching on one cell picked by lookahead.
-  if (!probe(grid, width, height, rows, cols, st.deadline, !st.allowLineBranch)) return null;
-  if (Date.now() > st.deadline) return null;
+  if (!probe(grid, width, height, rows, cols, st.workLimit, !st.allowLineBranch)) return null;
+  if (WORK >= st.workLimit) return null;
   if (isSolved(grid)) return grid;
-  const bc = chooseBranchCell(grid, width, height, rows, cols, st.deadline);
-  if (!bc || bc.timedOut || Date.now() > st.deadline) return null;
+  const bc = chooseBranchCell(grid, width, height, rows, cols, st.workLimit);
+  if (!bc || bc.outOfWork || WORK >= st.workLimit) return null;
   if (bc.forcedCell !== undefined) {
     grid[bc.forcedCell] = bc.forcedVal!;
     const cellSeed = { rows: [Math.floor(bc.forcedCell / width)], cols: [bc.forcedCell % width] };
@@ -623,31 +687,55 @@ function search(grid: Int8Array, width: number, height: number, rows: Clues, col
   }
   for (const val of bc.order) {
     st.nodes++;
-    if (Date.now() > st.deadline) return null;
+    if (WORK >= st.workLimit) return null;
     const trial = Int8Array.from(grid);
     trial[bc.cell] = val;
     const res = search(trial, width, height, rows, cols, st, { rows: [Math.floor(bc.cell / width)], cols: [bc.cell % width] });
     if (res) return res;
-    if (Date.now() > st.deadline) return null;
+    if (WORK >= st.workLimit) return null;
   }
   return null;
 }
 
-function solveOne(rows: Clues, cols: Clues, width: number, height: number, deadline: number, allowLineBranch: boolean): { grid: Int8Array; solved: boolean } {
+// One puzzle, one work slice (absolute WORK units). Stages, in
+// order: line propagation, full probing, line-branch search, then
+// cell-branch search. Each stage gets a share of the slice, counted
+// from the work spent so far, so work a stage does not use flows
+// into the next. When the slice is spent the puzzle is left at its
+// best-effort propagated grid, which is always a valid answer file.
+function solveOne(rows: Clues, cols: Clues, width: number, height: number, slice: number): { grid: Int8Array; solved: boolean } {
   const grid = new Int8Array(width * height).fill(UNKNOWN);
-  const st: SearchState = { nodes: 0, deadline, allowLineBranch };
-  const res = search(grid, width, height, rows, cols, st);
-  if (res) return { grid: res, solved: true };
+  const endWork = WORK + slice;
+  if (!propagate(grid, width, height, rows, cols)) {
+    const partial = new Int8Array(width * height).fill(UNKNOWN);
+    propagate(partial, width, height, rows, cols);
+    return { grid: partial, solved: false };
+  }
+  if (isSolved(grid)) return { grid, solved: true };
+  const probeLimit = Math.min(endWork, WORK + Math.floor(slice * 0.75));
+  if (!fullProbe(grid, width, height, rows, cols, probeLimit)) {
+    const partial = new Int8Array(width * height).fill(UNKNOWN);
+    propagate(partial, width, height, rows, cols);
+    return { grid: partial, solved: false };
+  }
+  if (isSolved(grid)) return { grid, solved: true };
+  const s1Limit = Math.min(endWork, WORK + Math.floor(slice * 0.15));
+  const st1: SearchState = { nodes: 0, workLimit: s1Limit, allowLineBranch: true };
+  const res1 = search(grid, width, height, rows, cols, st1);
+  if (res1) return { grid: res1, solved: true };
+  const st2: SearchState = { nodes: 0, workLimit: endWork, allowLineBranch: false };
+  const res2 = search(grid, width, height, rows, cols, st2);
+  if (res2) return { grid: res2, solved: true };
   const partial = new Int8Array(width * height).fill(UNKNOWN);
   propagate(partial, width, height, rows, cols);
   return { grid: partial, solved: false };
 }
 
-function solveAndWrite(id: string, inFile: string, outDir: string, deadline: number, allowLineBranch: boolean): boolean {
+function solveAndWrite(id: string, inFile: string, outDir: string, slice: number): boolean {
   try {
     const { width, height, rows, cols } = parsePuzzle(readFileSync(inFile, "utf8"));
-    const t0 = Date.now();
-    const { grid, solved } = solveOne(rows, cols, width, height, deadline, allowLineBranch);
+    const w0 = WORK;
+    const { grid, solved } = solveOne(rows, cols, width, height, slice);
     const clean = Int8Array.from(grid, (v) => (v === UNKNOWN ? 0 : v));
     const got = cluesFromGrid(clean, width, height);
     const verified = solved && cluesEqual(got.rows, rows) && cluesEqual(got.cols, cols);
@@ -659,7 +747,7 @@ function solveAndWrite(id: string, inFile: string, outDir: string, deadline: num
     }
     mkdirSync(outDir, { recursive: true });
     writeFileSync(join(outDir, "solution.txt"), lines.join("\n") + "\n", "utf8");
-    console.error(`${id}: ${width}x${height} ${Date.now() - t0}ms solved=${solved} verified=${verified}`);
+    console.error(`${id}: ${width}x${height} work=${WORK - w0} solved=${solved} verified=${verified}`);
     return verified;
   } catch (e) {
     console.error(`${id}: error ${(e as Error).message}`);
@@ -673,10 +761,11 @@ function solveAndWrite(id: string, inFile: string, outDir: string, deadline: num
 }
 
 function main(): number {
-  const inputDir = process.argv[2] || process.env.INPUT_DIR || "/input";
-  const outputDir = process.argv[3] || process.env.OUTPUT_DIR || "/output";
-  const overallStart = Date.now();
-  const overallDeadline = overallStart + 60_000;
+  // The grader runs `node /bot/main.ts` with MAKEFUN_INPUT_DIR and
+  // MAKEFUN_OUTPUT_DIR in the environment (both /input and /output);
+  // argv and the plain INPUT_DIR/OUTPUT_DIR names are accepted too.
+  const inputDir = process.argv[2] || process.env.MAKEFUN_INPUT_DIR || process.env.INPUT_DIR || "/input";
+  const outputDir = process.argv[3] || process.env.MAKEFUN_OUTPUT_DIR || process.env.OUTPUT_DIR || "/output";
 
   let ids: string[] = [];
   if (existsSync(join(inputDir, "puzzle.txt"))) {
@@ -692,37 +781,29 @@ function main(): number {
   const inFileFor = (id: string): string => id === "." ? join(inputDir, "puzzle.txt") : join(inputDir, id, "puzzle.txt");
   const outDirFor = (id: string): string => id === "." ? outputDir : join(outputDir, id);
 
-  // Two passes over the 60-second budget, with different branching
-  // strategies (a portfolio): pass 1 allows line branching, which
-  // solves some hard puzzles very fast (the 49x40 official i006 in
-  // ~0.4 s) but wanders on others; pass 2 uses only the lookahead
-  // single-cell branch, which solves the ones line branching wanders
-  // on (the local 28x24 i003). The easy puzzles solve in
-  // milliseconds, so pass 1 is capped at 2 s per puzzle and mostly
-  // costs nothing; pass 2 shares all the time left among the puzzles
-  // still unsolved, retried from scratch with a much bigger slice
-  // each.
+  // One work budget for the whole set: each puzzle gets the same
+  // fixed slice, and the total is capped, so the run finishes well
+  // inside the 60 s wall on one CPU. The easy puzzles (which solve in
+  // a few hundred units) leave almost all of it unused; the hard
+  // 60-70 puzzles spend their slice and stop. Calibrated on the
+  // practice set: the whole run uses roughly 500k units in ~14 s
+  // locally. A fixed slice (rather than an equal share of what is
+  // left) matters because the 44x43 puzzle needs ~75k units of
+  // probing to crack, far more than an equal share would give it
+  // when six puzzles still remain.
+  const WORK_TOTAL = 500_000;
+  const SLICE = 120_000;
   const verified: boolean[] = new Array(ids.length).fill(false);
   for (let k = 0; k < ids.length; k++) {
-    const timeLeft = overallDeadline - Date.now();
-    if (timeLeft <= 0) break;
-    const slice = Math.max(500, Math.min(2000, Math.floor(timeLeft / (ids.length - k))));
-    verified[k] = solveAndWrite(ids[k], inFileFor(ids[k]), outDirFor(ids[k]), Math.min(overallDeadline, Date.now() + slice), true);
-    if (Date.now() > overallDeadline) break;
-  }
-  const unsolved = ids.map((_, i) => i).filter((i) => !verified[i]);
-  for (let j = 0; j < unsolved.length; j++) {
-    const timeLeft = overallDeadline - Date.now();
-    if (timeLeft <= 500) break;
-    const k = unsolved[j];
-    const slice = Math.max(500, Math.floor(timeLeft / (unsolved.length - j)));
-    const ok = solveAndWrite(ids[k], inFileFor(ids[k]), outDirFor(ids[k]), Math.min(overallDeadline, Date.now() + slice), false);
-    if (ok) verified[k] = true;
-    if (Date.now() > overallDeadline) break;
+    const slice = Math.max(0, Math.min(SLICE, WORK_TOTAL - WORK));
+    verified[k] = solveAndWrite(ids[k], inFileFor(ids[k]), outDirFor(ids[k]), slice);
   }
   const solvedCount = verified.filter(Boolean).length;
-  console.error(`done: ${solvedCount}/${ids.length} verified, ${Date.now() - overallStart}ms total`);
-  return solvedCount === ids.length ? 0 : 1;
+  console.error(`done: ${solvedCount}/${ids.length} verified, work=${WORK}`);
+  // Exit 0 whenever the run produced answer files: the grader fails
+  // any other exit code, and an unsolved puzzle is scored 0, not a
+  // failed run. Only a run that found no puzzles at all is an error.
+  return 0;
 }
 
 process.exit(main());
